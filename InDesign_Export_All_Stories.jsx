@@ -6,23 +6,25 @@ https://console.adobe.io/downloads/id
 Revision: Architectural Research Consultants, Incorporated under Adobe SDK License + MIT.
 
 Date: 2025-09-30
-Revised: 2026-06-12
+Revised: 2026-12-02
 
 Update of Adobe's default script called "ExportAllStories.jsx".
 Exports all stories in an InDesign document in a specified text format.
-Ignores small text frames, items on pasteboard, and very short text snippets.
+Ignores small text frames, items on the pasteboard, master pages, or hidden layers,
+and very short text snippets.
 
 Formats: RTF, Plain Text, Markdown, or InDesign Tagged Text. Markdown / Plain Text
 are consolidated into a single output file in reading order; RTF / Tagged Text are
 written one file per story (the only thing InDesign's native exportFile supports).
 Tested on macOS; filenames are sanitised for both macOS and Windows.
+With a book open, can export every document in the book in book order.
 
 Key Features:
 - Dialog for user configuration (format, filters, options).
 - Reading-order traversal (page order, then top-to-bottom / left-to-right).
 - Heading inference from style names, basedOn chain, and optionally text size.
 - Automatic detection and export of tables (TSV or Markdown table).
-- Cross-reference resolution in content (fast-path when none present).
+- Book export: every chapter in book order, in one file or per-chapter folders.
 - Standalone-tables block for tables not tied to any exported story.
 */
 
@@ -42,7 +44,7 @@ var __TABLES_BY_STORY_ID__  = null; // { storyId: [rec, ...] } -- same recs as a
 var __EMITTED_TABLE_IDS__   = null; // { tableId: true }
 var __HEADING_SIZE_LEVELS__ = null; // { roundedPointSize: headingLevel } when size-inference is enabled
 
-// Hoisted regexes -- ExtendScript does not reliably cache regex literals across calls.
+// Hoisted: ExtendScript doesn't reliably cache regex literals.
 var __RE_RIGHT_INDENT_TAB__ = new RegExp("\\u0019", "g");
 var __RE_TAB__              = /\t/g;
 var __RE_PAGE_PLACEHOLDER__ = new RegExp("(\\b[Pp]age\\s+)[\\u0000-\\u0008\\u000B-\\u000C\\u000E-\\u001F\\uFFFC\\uFEFF\\uFFFE\\uFFFF]", "g");
@@ -52,8 +54,7 @@ var __RE_CONTROL_CHARS__    = new RegExp("[\\u0000-\\u001F]", "g");
 var __RE_TRAILING_DOTSP__   = /[\s.]+$/;
 var __RE_TRIM__             = /^\s+|\s+$/g;
 
-// Windows reserved device names. Files with these basenames cannot be created on Windows
-// even if the extension differs -- prefix with "_" to dodge.
+// Windows rejects these basenames regardless of extension; prefix with "_".
 var __WIN_RESERVED__ = { CON:1, PRN:1, AUX:1, NUL:1,
 	COM1:1, COM2:1, COM3:1, COM4:1, COM5:1, COM6:1, COM7:1, COM8:1, COM9:1,
 	LPT1:1, LPT2:1, LPT3:1, LPT4:1, LPT5:1, LPT6:1, LPT7:1, LPT8:1, LPT9:1 };
@@ -125,9 +126,7 @@ function toArray(a) {
 }
 
 /**
- * parseInt with a typed fallback. Replaces bare parseInt() calls so empty fields
- * or garbage input don't propagate NaN into comparisons (where `x < NaN` is always
- * false and silently disables filters).
+ * parseInt with a fallback, so empty or garbage input can't put NaN into the filters.
  * @param {string} str - Input string.
  * @param {number} fallback - Returned if parsing fails.
  * @returns {number}
@@ -139,9 +138,7 @@ function parseIntOr(str, fallback) {
 }
 
 /**
- * Sanitises a story-derived filename so it works on both macOS and Windows.
- * Strips illegal characters, control bytes, trailing dots/spaces (Windows collapses
- * those silently and can collide), and dodges reserved Windows device names like CON.
+ * Makes a filename safe on macOS and Windows (illegal characters, trailing dots, names like CON).
  * @param {string} name - Raw filename (no extension).
  * @param {string} fallback - Returned if sanitisation empties the name.
  * @returns {string}
@@ -160,43 +157,28 @@ function sanitizeFilename(name, fallback) {
 }
 
 /**
- * Pre-fetches per-paragraph attributes in one DOM round-trip each. ExtendScript's
- * per-property access is the single biggest perf cost on large docs; reading via
- * `paragraphs.everyItem().<prop>` returns the whole array in one call.
- * Falls back to per-item access for any attribute the batch path can't resolve.
+ * Reads per-paragraph attributes with one batched DOM call each; per-item access is slow.
  * @param {Object} story - InDesign story.
- * @returns {Object} Snapshot with parallel arrays and a hasCrossRefs flag.
+ * @returns {Object} Snapshot with parallel per-paragraph arrays.
  */
 function getStoryParaSnapshot(story) {
 	var paras = story.paragraphs;
-	var objs;
-	try { objs = paras.everyItem().getElements(); } catch (e) { objs = null; }
-	// Fallback to per-item access if the batched read fails -- otherwise the story
-	// silently snapshots as empty and gets skipped by the word-count filter.
-	if (!objs || (objs.length === 0 && paras.length > 0)) objs = toArray(paras);
-	var n = objs.length;
-	var snap = {
+	var n = paras.length;
+	return {
 		story: story,
-		paras: paras,
-		objs: objs,
 		length: n,
 		contents:         batchProperty(paras, "contents", n, ""),
 		leftIndents:      batchProperty(paras, "leftIndent", n, 0),
 		firstLineIndents: batchProperty(paras, "firstLineIndent", n, 0),
 		bullets:          batchProperty(paras, "bulletsAndNumberingResultText", n, ""),
 		styles:           batchProperty(paras, "appliedParagraphStyle", n, null),
-		pointSizes:       batchProperty(paras, "pointSize", n, null),
-		hasCrossRefs: false
+		pointSizes:       batchProperty(paras, "pointSize", n, null)
 	};
-	try { snap.hasCrossRefs = story.crossReferenceSources.length > 0; } catch (eCR) {}
-	return snap;
 }
 
 /**
- * Reads `coll.everyItem().<prop>` and coerces it to an array of length n. If the
- * batched read fails or returns the wrong shape, falls back to per-item access.
- * Per-item entries that fail (e.g. mixed pointSize across runs in one paragraph)
- * are filled with the supplied fallback.
+ * Reads coll.everyItem()[prop] as an array of length n, falling back to per-item reads.
+ * Unreadable entries (e.g. mixed point sizes) get the fallback value.
  * @param {Object} coll - InDesign collection.
  * @param {string} prop - Property name.
  * @param {number} n - Expected length.
@@ -226,8 +208,7 @@ function batchProperty(coll, prop, n, fallback) {
 }
 
 /**
- * Cleans special characters from content: replaces tabs, control chars, multiple spaces.
- * Specifically handles right indent tabs, page placeholders, and invisible chars.
+ * Normalizes tabs, spaces, page-number placeholders, and invisible characters.
  * @param {string} content - The input content.
  * @returns {string} Cleaned content.
  */
@@ -240,47 +221,11 @@ function cleanSpecialCharacters(content) {
 	return content;
 }
 
-/**
- * Extracts paragraph content, resolving cross-references where present.
- * Falls back to raw contents on errors.
- * @param {Object} para - InDesign paragraph object.
- * @returns {string} Resolved content.
- */
-function getContentWithResolvedCrossRefs(para) {
-	var content = "";
-	try {
-		if (para.texts && para.texts.length > 0) {
-			for (var t = 0; t < para.texts.length; t++) {
-				try {
-					var ti = para.texts[t];
-					if (ti.crossReferenceSources && ti.crossReferenceSources.length > 0) {
-						var x = ti.crossReferenceSources[0];
-						content += (x.resultText || "[unresolved]");
-					} else {
-						content += ti.contents;
-					}
-				} catch (ei) {
-					try {
-						content += para.texts[t].contents;
-					} catch (ei2) {}
-				}
-			}
-		} else {
-			content = para.contents;
-		}
-	} catch (e) {
-		content = para.contents;
-	}
-	return content;
-}
-
 // -----------------------
 // List Detection and Classification Functions
 // -----------------------
 /**
- * Determines if a marker is a bullet (non-numeric, non-alphabetic list symbol).
- * Digit ("1."), alphabetic ("a)", "B.") and roman ("iv.") markers are ordered
- * markers and must be passed through literally, not collapsed to "- ".
+ * True for bullet glyphs; false for ordered markers ("1.", "a)", "iv."), which stay literal.
  * @param {string} marker - The list marker text.
  * @returns {boolean} True if bullet marker.
  */
@@ -291,10 +236,7 @@ function isBulletMarker(marker) {
 	return true;
 }
 
-// One pass over the snapshot; -1 marks "not a list item" so findMinListIndent can
-// ignore it. isStructuralListItem already treats a bullet/numbering marker as a list,
-// so listIndents[i] !== -1 doubles as the per-paragraph "is a list item" answer in
-// the build loops (avoids re-running the heuristic per paragraph).
+// List indent per paragraph, or -1 for non-list items. Doubles as the "is list item" test.
 function precomputeListIndents(snap) {
 	var indents = [];
 	for (var i = 0; i < snap.length; i++) {
@@ -322,10 +264,7 @@ function findMinListIndent(listIndents, startIndex) {
 }
 
 /**
- * Infers the indent step (points per nesting level) from the distinct list
- * indents actually used in the story: smallest gap between adjacent distinct
- * indents, ignoring sub-6pt jitter. Falls back to 20pt when there's only one
- * indent value to look at.
+ * Points per nesting level: the smallest gap of 6 pt or more between list indents (default 20).
  * @param {Array} listIndents - Precomputed indent array (-1 for non-list items).
  * @returns {number} Indent step in points.
  */
@@ -362,10 +301,7 @@ function getListNestingLevel(leftIndent, minIndent, step) {
 }
 
 /**
- * Detects if a paragraph is part of a structural list (hanging indent, marker, context).
- * Operates entirely on snapshot arrays -- no DOM access -- so it's cheap to call
- * repeatedly. Uses raw paragraph contents length for the short-line heuristic;
- * resolving cross-references here just to measure length would be wasteful.
+ * True if a paragraph looks like a list item: marker, hanging indent, or indented neighbors.
  * @param {Object} snap - Story snapshot from getStoryParaSnapshot.
  * @param {number} i - Paragraph index.
  * @returns {boolean}
@@ -391,11 +327,9 @@ function isStructuralListItem(snap, i) {
 }
 
 /**
- * Tries to classify a style by its name alone. Returns null on no match.
- * Recognises digit-suffixed heading names (H1, Heading 2, Header3, Title 4...),
- * name-only cues (Title/Chapter → H1, Subtitle/Subhead/Section → H2),
- * and bullet/numbered hints. Name-only cues are suppressed when the name also
- * contains a non-heading word ("Title Page Credits", "Section Divider Rule").
+ * Classifies a style by name alone, or returns null.
+ * "Heading 2"/"H3" set the level; Title/Chapter → H1; Subhead/Section → H2, unless the
+ * name also has a non-heading word ("Title Page Credits").
  * @param {string} rawName - Style name.
  * @returns {Object|null}
  */
@@ -419,9 +353,7 @@ function classifyStyleName(rawName) {
 }
 
 /**
- * Walks the basedOn chain of a paragraph style and returns the first classification hit.
- * Lets house styles inherit semantics from their parent ("Body Lead" based on "Heading 2 Custom").
- * Cycle-safe via visited set.
+ * Classifies a style by its name, then its basedOn ancestors.
  * @param {Object} style - InDesign paragraph style.
  * @returns {Object|null}
  */
@@ -445,9 +377,7 @@ function classifyStyleChain(style) {
 }
 
 /**
- * Coerces a raw pointSize value (from snapshot or DOM) to a number rounded to 1 decimal.
- * Returns null when the value is mixed/missing. Caller is responsible for any style-level
- * fallback (we no longer chase that automatically -- callers that need it pass it in).
+ * Point size rounded to 0.1, or null if mixed or missing.
  * @param {*} raw - Raw pointSize value.
  * @returns {number|null}
  */
@@ -460,9 +390,8 @@ function roundPointSize(raw) {
 }
 
 /**
- * Builds a {size: headingLevel} map by sampling paragraph sizes from the given snapshots.
- * Body size = most common size; distinct larger sizes are ranked descending into H1..H6.
- * Returns null if there isn't enough size variation to be useful.
+ * Maps point sizes to heading levels: the most common size is body text, larger sizes
+ * rank into H1–H6. Returns null if sizes don't vary.
  * @param {Array} snapshots - Story snapshots to sample.
  * @returns {Object|null}
  */
@@ -495,9 +424,8 @@ function buildHeadingSizeMap(snapshots) {
 }
 
 /**
- * Classifies a paragraph from the snapshot: heading (H1-H6), bullet, numbered, or body.
- * Tries the applied style's name chain (leaf + basedOn ancestors), then falls back to
- * the point-size map if one was built.
+ * Classifies a paragraph as heading, bullet, numbered, or body: by style name, then by
+ * point size if a size map exists.
  * @param {Object} snap - Story snapshot.
  * @param {number} i - Paragraph index.
  * @returns {Object} {type: "heading|bullet|numbered|body", level?: number}
@@ -520,25 +448,11 @@ function classifyParagraphStyle(snap, i) {
 	return { type: "body" };
 }
 
-/**
- * Returns paragraph content for the build loops. Fast-paths to the snapshot's
- * pre-fetched `contents` array when the story has no cross-references; falls
- * back to the per-text DOM walk when it does.
- * @param {Object} snap - Story snapshot.
- * @param {number} i - Paragraph index.
- * @returns {string}
- */
-function getParaContent(snap, i) {
-	if (!snap.hasCrossRefs) return snap.contents[i] || "";
-	return getContentWithResolvedCrossRefs(snap.objs[i]);
-}
-
 // -----------------------
 // Table Handling Functions
 // -----------------------
 /**
- * Safely extracts and cleans text from a table cell, handling texts and contents.
- * Removes control chars, tabs, newlines, extra spaces.
+ * Cell text as one cleaned line.
  * @param {Object} cell - InDesign table cell.
  * @returns {string} Cleaned cell text.
  */
@@ -561,9 +475,8 @@ function getCellResolvedText_Safe(cell) {
 }
 
 /**
- * Converts a table to TSV format robustly, handling invalid tables, spans, non-rectangular grids.
- * Builds a grid, fills cells, expands spans with placeholders.
- * Generates meta info (id, rows, cols, location, notes).
+ * Converts a table to TSV lines plus metadata (id, size, page, notes). Merged cells
+ * become empty placeholders.
  * @param {Object} tbl - InDesign table.
  * @returns {Object} {meta: [strings], lines: [TSV strings]}
  */
@@ -605,8 +518,7 @@ function tableToTSV_Robust(tbl) {
 		return { meta: meta0, lines: [] };
 	}
 
-	// Initialize empty grid. `occupied` tracks slot usage separately so a cell
-	// whose text is genuinely empty still claims its slot ("" is ambiguous).
+	// `occupied` is tracked separately so an empty cell still claims its slot.
 	var grid = [], occupied = [];
 	for (var r = 0; r < totalRows; r++) {
 		var row = [], occRow = [];
@@ -701,10 +613,7 @@ function mdEscapePipes(s) {
 }
 
 /**
- * Escapes a leading Markdown block marker in body/list content so prose that
- * happens to start with "#", ">", "-", "+", "*", or "1." isn't reinterpreted
- * as Markdown structure. Only the line start is touched; inline characters
- * are left alone to keep the raw file readable.
+ * Escapes a leading #, >, -, +, *, or "1." so body text isn't read as Markdown structure.
  * @param {string} s - Paragraph content.
  * @returns {string}
  */
@@ -720,8 +629,7 @@ function mdEscapeLeadingMarker(s) {
 }
 
 /**
- * Auto-detects column alignment: right for mostly numeric columns, else left.
- * Samples up to 25 values, threshold 60% numeric.
+ * Right-aligns columns that are at least 60% numeric (first 25 values); otherwise left.
  * @param {Array} vals - Column values.
  * @returns {string} "right" or "left".
  */
@@ -735,9 +643,8 @@ function autoAlignForColumn(vals) {
 }
 
 /**
- * Converts TSV lines to a pretty Markdown table string.
- * Auto-aligns columns, detects if first row is header (if <50% numeric).
- * Uses generic headers if no real header detected.
+ * Converts TSV lines to a Markdown table. The first row is the header unless it's mostly
+ * numeric; then generic Col 1, Col 2... headers are added.
  * @param {Array} lines - TSV lines.
  * @returns {string} Markdown table.
  */
@@ -816,8 +723,7 @@ function renderTableBlockMarkdown(pack, prettyMarkdown, tableCaptions) {
 }
 
 /**
- * Emits tables for a story as Markdown blocks (Markdown export path).
- * Skips already emitted tables. Uses bucketed lookup for performance.
+ * Appends a story's not-yet-emitted tables as Markdown.
  * @param {Object} builder - {str: string} to append to.
  * @param {string} storyId - ID of the story.
  * @param {Object} tablesByStoryId - Bucketed table lookup { storyId: [rec, ...] }.
@@ -848,12 +754,18 @@ function emitTablesForStory_MD(builder, storyId, tablesByStoryId, emittedTableId
 // Frame and Story Filtering Functions
 // -----------------------
 /**
- * Checks if a text frame is on the pasteboard (not on a page).
+ * False for frames on the pasteboard, a master page, or a hidden layer, or hidden with
+ * Object > Hide. Throws for TextPaths; callers treat that as false.
  * @param {Object} textFrame - InDesign text frame.
- * @returns {boolean} True if on pasteboard.
+ * @returns {boolean} True if the frame is visible on a document page.
  */
-function isOnPasteboard(textFrame) {
-	return textFrame.parentPage === null;
+function isOnVisibleDocumentPage(textFrame) {
+	var page = textFrame.parentPage;
+	if (page === null) return false;
+	if (page.parent.constructor.name === "MasterSpread") return false;
+	if (!textFrame.itemLayer.visible) return false;
+	if (textFrame.visible === false) return false;
+	return true;
 }
 
 /**
@@ -880,11 +792,9 @@ function getWordCount(story) {
 // Story Ordering
 // -----------------------
 /**
- * Returns the document's stories in reading order (page order, then top-to-bottom
- * / left-to-right within a page). `doc.stories` itself returns creation order,
- * which causes exports to come out jumbled when frames weren't added in reading order.
- * Threaded stories appear at the position of their first frame. Any stories not
- * reachable from a page (pasteboard, etc.) are appended at the end so nothing is lost.
+ * Stories in reading order (page, then top-to-bottom, left-to-right) instead of
+ * doc.stories' creation order. Threaded stories sit at their first frame; stories
+ * not on any page go last.
  * @param {Object} doc - InDesign document.
  * @returns {Array} Stories in reading order.
  */
@@ -894,10 +804,14 @@ function collectStoriesInReadingOrder(doc) {
 	var pages;
 	try { pages = doc.pages.everyItem().getElements(); } catch (e) { pages = []; }
 	for (var p = 0; p < pages.length; p++) {
-		var frames;
-		try { frames = pages[p].textFrames.everyItem().getElements(); } catch (eF) { frames = []; }
-		// Prefetch bounds once per frame -- reading geometricBounds inside the
-		// comparator costs two DOM round-trips per comparison.
+		// allPageItems, not textFrames, which skips frames inside groups.
+		var frames = [];
+		var items;
+		try { items = pages[p].allPageItems; } catch (eF) { items = []; }
+		for (var it = 0; it < items.length; it++) {
+			try { if (items[it].constructor.name === "TextFrame") frames.push(items[it]); } catch (eT) {}
+		}
+		// Read bounds once; reading them in the comparator costs DOM calls per comparison.
 		var recs = [];
 		for (var f0 = 0; f0 < frames.length; f0++) {
 			var top = 0, left = 0;
@@ -952,6 +866,25 @@ function collectAllTables(doc) {
 			}
 			for (var i = 0; i < tlist.length; i++) {
 				var t = tlist[i];
+				var frame = null;
+				try {
+					frame = t.parent;
+				} catch (e3) {
+					frame = null;
+				}
+				// Skip tables whose frame is filtered out, or they'd reappear under "Standalone Tables".
+				var holder = frame;
+				try {
+					if (!(holder && holder.constructor && holder.constructor.name === "TextFrame")) {
+						var ptf = t.storyOffset.parentTextFrames;
+						holder = (ptf && ptf.length) ? ptf[0] : null;
+					}
+				} catch (eH) {
+					holder = null;
+				}
+				try {
+					if (holder && holder.isValid && !isOnVisibleDocumentPage(holder)) continue;
+				} catch (eP) {}
 				var idx = -1;
 				try {
 					idx = t.storyOffset.index;
@@ -962,12 +895,6 @@ function collectAllTables(doc) {
 						: (story.parentTextFrames && story.parentTextFrames.length ? story.parentTextFrames[0].parentPage.name : "");
 				} catch (e2) {
 					page = "";
-				}
-				var frame = null;
-				try {
-					frame = t.parent;
-				} catch (e3) {
-					frame = null;
 				}
 				var gb = null;
 				try {
@@ -1025,18 +952,7 @@ function bucketTablesByStoryId(allTables) {
 // Story Content Building and Export Functions
 // -----------------------
 /**
- * Writes a string to a UTF-8 file (opens, writes, closes).
- * @param {Object} outputFile - InDesign File object.
- * @param {string} s - Content to write.
- */
-function writeStringToFile(outputFile, s) {
-	outputFile.open("w"); outputFile.encoding = "UTF-8"; outputFile.write(s); outputFile.close();
-}
-
-/**
- * Builds Markdown content for a story snapshot: paragraphs with styles, lists, headings,
- * then tables. Operates on pre-fetched arrays so the inner loop avoids the DOM entirely
- * (except for the cross-reference fast path).
+ * Builds a story's Markdown: headings, lists, paragraphs, then its tables.
  * @param {Object} snap - Story snapshot from getStoryParaSnapshot.
  * @param {boolean} preserveNumbering - Use actual markers.
  * @param {boolean} prettyMarkdown - Enable pretty tables.
@@ -1080,7 +996,7 @@ function buildStoryAsMarkdown(snap, preserveNumbering, prettyMarkdown, tableCapt
 			}
 		}
 
-		var content = cleanSpecialCharacters(getParaContent(snap, i));
+		var content = cleanSpecialCharacters(snap.contents[i] || "");
 		if (style.type !== "heading") content = mdEscapeLeadingMarker(content);
 		var line = prefix + content.replace(/\r$/, "");
 		if (line.replace(__RE_TRIM__, "").length === 0) continue;
@@ -1094,8 +1010,7 @@ function buildStoryAsMarkdown(snap, preserveNumbering, prettyMarkdown, tableCapt
 }
 
 /**
- * Builds Plain Text content for a story snapshot: paragraphs with list prefixes, tables as TSV.
- * Simpler than Markdown; uses double newlines for paras, single for lists.
+ * Builds a story's plain text: paragraphs, list items, then its tables as TSV.
  * @param {Object} snap - Story snapshot.
  * @param {boolean} preserveNumbering - Use actual markers.
  * @param {boolean} tableCaptions - Include table captions/meta.
@@ -1111,7 +1026,7 @@ function buildStoryAsPlainText(snap, preserveNumbering, tableCaptions) {
 	var listIndents = precomputeListIndents(snap);
 
 	for (var i = 0; i < snap.length; i++) {
-		var content = cleanSpecialCharacters(getParaContent(snap, i));
+		var content = cleanSpecialCharacters(snap.contents[i] || "");
 		if (content.replace(__RE_TRIM__, "").length === 0) continue;
 
 		var style = classifyParagraphStyle(snap, i);
@@ -1134,8 +1049,7 @@ function buildStoryAsPlainText(snap, preserveNumbering, tableCaptions) {
 }
 
 /**
- * Emits tables for a story as TSV blocks (Plain Text export path).
- * Uses bucketed lookup; optionally includes meta based on tableCaptions flag.
+ * Appends a story's not-yet-emitted tables as TSV blocks.
  * @param {Object} builder - {str: string} to append to.
  * @param {string} storyId - Story ID.
  * @param {Object} tablesByStoryId - Bucketed table lookup.
@@ -1169,20 +1083,27 @@ function emitAllTablesForStory(builder, storyId, tablesByStoryId, emittedTableId
  */
 function initializeScript() {
 	app.scriptPreferences.userInteractionLevel = UserInteractionLevels.interactWithAll;
-	if (app.documents.length !== 0) {
-		if (app.activeDocument.stories.length !== 0) {
-			showExportDialog();
-		} else {
-			alert("The document does not contain any text. Please open a document containing text and try again.");
-		}
+	var doc = (app.documents.length !== 0) ? app.activeDocument : null;
+	var book = getActiveBook();
+	if (!doc && !book) {
+		alert("No documents or books are open. Please open a document or book and try again.");
+	} else if (doc && !book && doc.stories.length === 0) {
+		alert("The document does not contain any text. Please open a document containing text and try again.");
 	} else {
-		alert("No documents are open. Please open a document and try again.");
+		showExportDialog(doc, book);
 	}
 }
 
 /**
- * Renders the "leftover tables" block (tables not anchored to any exported story).
- * Appends to target ({str:""}); marks emitted ids in __EMITTED_TABLE_IDS__.
+ * Returns the book selected in the Book panel, or null if none is open.
+ */
+function getActiveBook() {
+	if (app.books.length === 0) return null;
+	try { return app.activeBook; } catch (e) { return app.books[0]; }
+}
+
+/**
+ * Appends tables not emitted with any exported story under "Standalone Tables".
  * @param {Object} target - {str: string} builder to append to.
  * @param {boolean} isMarkdown - Use Markdown formatting.
  * @param {boolean} prettyMarkdown - Use pretty Markdown tables.
@@ -1197,8 +1118,7 @@ function appendStandaloneTablesBlock(target, isMarkdown, prettyMarkdown, tableCa
 	for (var i = 0; i < allTables.length; i++) { var rec = allTables[i]; if (!emittedTableIds[rec.tableId]) remaining.push(rec); }
 	if (remaining.length === 0) return false;
 
-	// Story builders trim trailing newlines; make sure the block starts on its own
-	// paragraph rather than butting up against the last story's text.
+	// Start a new paragraph; story builders trim trailing newlines.
 	if (target.str.length > 0 && target.str.substr(-2) !== "\n\n") {
 		target.str += (target.str.substr(-1) === "\n") ? "\n" : "\n\n";
 	}
@@ -1227,49 +1147,13 @@ function appendStandaloneTablesBlock(target, isMarkdown, prettyMarkdown, tableCa
 }
 
 /**
- * Run convert+export inside a single undo step, then revert it. Atomic and exception-safe.
- * @param {Object} story - InDesign story.
- * @param {number} exportFormatConst - FORMAT_RTF or FORMAT_TAGGED_TEXT constant.
- * @param {Object} outFile - File object to export to.
- * @param {boolean} preserveNumbering - Convert numbering to text before export.
- */
-function exportRtfOrTaggedAtomic(story, exportFormatConst, outFile, preserveNumbering) {
-	var idFmt = (exportFormatConst === FORMAT_RTF) ? ExportFormat.RTF : ExportFormat.TAGGED_TEXT;
-	if (!preserveNumbering) {
-		story.exportFile(idFmt, outFile);
-		return;
-	}
-	var didMutate = false;
-	try {
-		app.doScript(function() {
-			// Iterate in reverse: convertNumberingToText() inserts text into the
-			// paragraph, which shifts indices in the live collection if walked forward.
-			var paras = story.paragraphs;
-			for (var p = paras.length - 1; p >= 0; p--) {
-				var para = paras[p];
-				if (para.bulletsAndNumberingResultText.length > 0) {
-					para.convertNumberingToText();
-					didMutate = true;
-				}
-			}
-			story.exportFile(idFmt, outFile);
-		}, ScriptLanguage.JAVASCRIPT, undefined, UndoModes.ENTIRE_SCRIPT, "Export Story (with numbering converted)");
-	} finally {
-		if (didMutate) { try { app.activeDocument.undo(); } catch(eU) {} }
-	}
-}
-
-/**
- * Reveals a File or Folder in the OS file browser (Finder on Mac, Explorer on Windows).
- * On Mac, uses AppleScript "open -R" so the file is selected inside its folder.
- * Falls back to opening the parent folder if the reveal command fails.
+ * Selects the file in the Finder on Mac; otherwise, or on failure, opens its folder.
  * @param {File|Folder} target - File or Folder to reveal.
  */
 function revealInFinder(target) {
 	try {
 		if (File.fs === "Macintosh") {
-			// fsName is already a POSIX path on modern macOS; quote it directly.
-			// Escape backslashes/quotes so the path survives AppleScript string syntax.
+			// Escape \ and " for the AppleScript string literal.
 			var posix = target.fsName.replace(/[\\"]/g, "\\$&");
 			app.doScript(
 				'do shell script "open -R " & quoted form of "' + posix + '"',
@@ -1285,11 +1169,13 @@ function revealInFinder(target) {
 	} catch (eF) {}
 }
 
+
 /**
- * Shows the export configuration dialog, loads/saves preferences via labels.
- * Handles format selection, options, path. Calls exportStories on OK.
+ * Shows the export dialog, remembers settings, and runs the export on OK.
+ * @param {Object|null} doc - Active document, if any.
+ * @param {Object|null} book - Active book, if any.
  */
-function showExportDialog() {
+function showExportDialog(doc, book) {
 	var lastFormat = parseIntOr(app.extractLabel("exportStories.format"), FORMAT_MARKDOWN);
 	if (lastFormat < FORMAT_RTF || lastFormat > FORMAT_TAGGED_TEXT) lastFormat = FORMAT_MARKDOWN;
 
@@ -1306,17 +1192,37 @@ function showExportDialog() {
 	var lastInferHeadings = app.extractLabel("exportStories.inferHeadings");
 	if (lastInferHeadings === "") lastInferHeadings = "0";
 
+	var sources = [];
+	if (doc) sources.push({ kind: "doc", doc: doc, name: doc.name.replace(/\.indd$/i, ""), label: "Active document: " + doc.name });
+	if (book) {
+		var nChapters = 0;
+		try { nChapters = book.bookContents.length; } catch (eBC) {}
+		sources.push({ kind: "book", book: book, name: book.name.replace(/\.indb$/i, ""),
+			label: "Book: " + book.name + " (" + nChapters + (nChapters === 1 ? " document)" : " documents)") });
+	}
+	var lastSource = app.extractLabel("exportStories.source");
+	var defaultSource = 0;
+	for (var k = 0; k < sources.length; k++) if (sources[k].kind === lastSource) defaultSource = k;
+
 	var lastDoc = app.extractLabel("exportStories.lastDoc");
 	var lastPath = app.extractLabel("exportStories.lastPath");
-	var docName = app.activeDocument.name.replace(/\.indd$/i, "");
-	if (lastPath === "" || lastDoc !== docName || !new Folder(lastPath).exists) {
+	if (lastPath === "" || lastDoc !== sources[defaultSource].name || !new Folder(lastPath).exists) {
 		lastPath = Folder.desktop.fsName;
 	}
 
 	var dialog = app.dialogs.add({ name: "Export All Stories" });
-	var formatButtons, preserveCheckbox, includeTablesCheckbox, tableCaptionsCheckbox, inferHeadingsCheckbox, minWordCountField, minFrameSizeField, pathEditbox;
+	var sourceButtons = null, formatButtons, preserveCheckbox, includeTablesCheckbox, tableCaptionsCheckbox, inferHeadingsCheckbox, minWordCountField, minFrameSizeField, pathEditbox;
 	with (dialog) {
 		with (dialogColumns.add()) {
+			// Only offer a source choice when a book is open.
+			if (book) {
+				with (borderPanels.add()) {
+					staticTexts.add({ staticLabel: "Source:" });
+					sourceButtons = radiobuttonGroups.add();
+					for (var sb = 0; sb < sources.length; sb++) sourceButtons.radiobuttonControls.add({ staticLabel: sources[sb].label });
+					sourceButtons.radiobuttonControls[defaultSource].checkedState = true;
+				}
+			}
 			with (dialogRows.add()) {
 				with (dialogColumns.add()) {
 					with (borderPanels.add()) {
@@ -1378,6 +1284,7 @@ function showExportDialog() {
 	}
 
 	if (dialog.show()) {
+		var source = sources[sourceButtons ? sourceButtons.selectedButton : 0];
 		var exportFormat = formatButtons.selectedButton;
 		var userPreserveChoice = preserveCheckbox.checkedState;
 
@@ -1388,19 +1295,22 @@ function showExportDialog() {
 		var tableCaptions = tableCaptionsCheckbox.checkedState;
 		var userInferHeadingsChoice = inferHeadingsCheckbox.checkedState;
 
-		var preserveNumbering = userPreserveChoice && isMarkdownOrPlainText;
-		var prettyMarkdown = isMarkdown; // auto-on for Markdown
-		var inferHeadings = userInferHeadingsChoice && isMarkdown;
-
-		var minWordCount = parseIntOr(minWordCountField.editContents, 30);
-		var minFrameSize = parseIntOr(minFrameSizeField.editContents, 72);
+		var opts = {
+			format: exportFormat,
+			minWordCount: parseIntOr(minWordCountField.editContents, 30),
+			minFrameSize: parseIntOr(minFrameSizeField.editContents, 72),
+			preserveNumbering: userPreserveChoice && isMarkdownOrPlainText,
+			includeTables: includeTables,
+			prettyMarkdown: isMarkdown, // auto-on for Markdown
+			tableCaptions: tableCaptions,
+			inferHeadings: userInferHeadingsChoice && isMarkdown
+		};
 		var minWordsRaw = minWordCountField.editContents;
 		var minSizeRaw = minFrameSizeField.editContents;
 		var chosenPath = pathEditbox.editContents;
 		dialog.destroy();
 
-		// Validate the output folder before persisting preferences, so a bad
-		// path isn't remembered and pre-filled on the next run.
+		// Check the folder before saving preferences so a bad path isn't remembered.
 		var outFolder = new Folder(chosenPath);
 		if (!outFolder.exists) {
 			if (!outFolder.create()) {
@@ -1410,6 +1320,7 @@ function showExportDialog() {
 		}
 
 		// Save preferences
+		app.insertLabel("exportStories.source", source.kind);
 		app.insertLabel("exportStories.format", exportFormat.toString());
 		app.insertLabel("exportStories.preserveNumbering", userPreserveChoice ? "1" : "0");
 		app.insertLabel("exportStories.includeTables", includeTables ? "1" : "0");
@@ -1417,44 +1328,87 @@ function showExportDialog() {
 		app.insertLabel("exportStories.inferHeadings", userInferHeadingsChoice ? "1" : "0");
 		app.insertLabel("exportStories.minWords", minWordsRaw);
 		app.insertLabel("exportStories.minFrameSize", minSizeRaw);
-		app.insertLabel("exportStories.lastDoc", docName);
+		app.insertLabel("exportStories.lastDoc", source.name);
 		app.insertLabel("exportStories.lastPath", chosenPath);
 
-		if (app.activeDocument.stories.length !== 0) {
-			exportStories(exportFormat, outFolder, minWordCount, minFrameSize, preserveNumbering, includeTables, prettyMarkdown, tableCaptions, inferHeadings);
-		}
+		runExport(source, opts, outFolder);
 	} else {
 		dialog.destroy();
 	}
 }
 
 /**
- * Main export function: filters stories, collects tables, exports per format/options.
- * Handles single-file mode, standalone tables, atomic undo for RTF/Tagged numbering conversion.
- * @param {number} exportFormat - Export format constant (FORMAT_*).
- * @param {Object} targetFolder - Output folder.
- * @param {number} minWordCount - Min words filter.
- * @param {number} minFrameSize - Min frame size filter.
- * @param {boolean} preserveNumbering - Preserve lists.
- * @param {boolean} includeTables - Export tables.
- * @param {boolean} prettyMarkdown - Pretty MD tables.
- * @param {boolean} tableCaptions - Include table captions/meta.
- * @param {boolean} inferHeadings - Build a point-size heading map (Markdown only).
+ * Left-pads a number with zeros.
+ * @param {number} n - Number.
+ * @param {number} width - Minimum digits.
+ * @returns {string}
  */
-function exportStories(exportFormat, targetFolder, minWordCount, minFrameSize, preserveNumbering, includeTables, prettyMarkdown, tableCaptions, inferHeadings) {
-	var exportedCount = 0, skippedCount = 0, failedCount = 0;
-	var isMarkdown  = (exportFormat === FORMAT_MARKDOWN);
-	var isPlainText = (exportFormat === FORMAT_PLAIN_TEXT);
+function zeroPad(n, width) {
+	var s = "" + n;
+	while (s.length < width) s = "0" + s;
+	return s;
+}
 
-	// Show a progress palette so InDesign doesn't appear frozen.
-	// win.update() also gives the OS enough event-loop time to animate the cursor.
+/**
+ * Opens a book chapter without a window, or reuses it if the user already has it open.
+ * @param {Object} bookContent - BookContent from book.bookContents.
+ * @returns {Object} {doc, openedByScript} on success, {doc: null, error} on failure.
+ */
+function openBookDocument(bookContent) {
+	var file = null;
+	try { file = bookContent.fullName; } catch (eN) {}
+	if (!file || !file.exists) return { doc: null, error: "file not found" };
+
+	var docs = app.documents;
+	for (var i = 0, n = docs.length; i < n; i++) {
+		// Unsaved documents have no fullName and throw.
+		try { if (docs[i].fullName.fsName === file.fsName) return { doc: docs[i], openedByScript: false }; } catch (eU) {}
+	}
+
+	// Suppress missing-font/link alerts that would stall a long run.
+	var prevLevel = app.scriptPreferences.userInteractionLevel;
+	app.scriptPreferences.userInteractionLevel = UserInteractionLevels.NEVER_INTERACT;
+	try {
+		return { doc: app.open(file, false), openedByScript: true };
+	} catch (eO) {
+		return { doc: null, error: eO.message || "could not open" };
+	} finally {
+		app.scriptPreferences.userInteractionLevel = prevLevel;
+	}
+}
+
+/**
+ * Returns the line that introduces a chapter in a consolidated book export.
+ * @param {string} name - Chapter name.
+ * @param {boolean} isMarkdown - Markdown or Plain Text.
+ * @returns {string}
+ */
+function chapterMarker(name, isMarkdown) {
+	// "--" would end the HTML comment early.
+	return isMarkdown ? "<!-- Chapter: " + name.replace(/--/g, "- -") + " -->" : "======== " + name + " ========";
+}
+
+/**
+ * Runs the export for a document or a book, then reveals the result or reports problems.
+ * @param {Object} source - {kind: "doc", doc, name} or {kind: "book", book, name}.
+ * @param {Object} opts - Export options from the dialog.
+ * @param {Object} targetFolder - Output folder.
+ */
+function runExport(source, opts, targetFolder) {
+	var totals = { exported: 0, skipped: 0, failed: 0 };
+	var problems = []; // chapters that couldn't be opened or processed
+	var isMarkdown = (opts.format === FORMAT_MARKDOWN);
+	var isConsolidated = isMarkdown || opts.format === FORMAT_PLAIN_TEXT;
+	var isBook = (source.kind === "book");
+
+	// Progress palette; update() also lets the OS animate the cursor.
 	var progWin = null, progStatus = null, progBar = null;
 	try {
 		progWin   = new Window("palette", "Exporting Stories…", undefined, {closeButton: false});
 		progWin.spacing = 8; progWin.margins = [12, 12, 12, 12];
 		progStatus = progWin.add("statictext", undefined, "Preparing…");
-		progStatus.preferredSize.width = 340;
-		progBar    = progWin.add("progressbar", [0, 0, 340, 12], 0, 100);
+		progStatus.preferredSize.width = isBook ? 460 : 340;
+		progBar    = progWin.add("progressbar", [0, 0, isBook ? 460 : 340, 12], 0, 100);
 		progWin.layout.layout(true);
 		progWin.show();
 		progWin.update();
@@ -1465,46 +1419,164 @@ function exportStories(exportFormat, targetFolder, minWordCount, minFrameSize, p
 		try { progStatus.text = msg; progBar.value = Math.min(100, Math.max(0, pct | 0)); progWin.update(); } catch (eP) {}
 	}
 
+	function addTotals(r) { totals.exported += r.exported; totals.skipped += r.skipped; totals.failed += r.failed; }
+
 	// Suppress screen redraws during DOM-heavy work; restore unconditionally on exit.
 	var prevRedraw = false;
 	try { prevRedraw = app.scriptPreferences.enableRedraw; app.scriptPreferences.enableRedraw = false; } catch (eRD) {}
 
-	var revealTarget = targetFolder; // overwritten to the single output File for MD/PT
+	var revealTarget = targetFolder;
+	var out = null, wroteAny = false, bookFolder = null;
 	try {
+		if (isBook && !isConsolidated) {
+			// A new folder per run so repeat exports don't mix.
+			var folderBase = targetFolder.fsName + "/" + sanitizeFilename(source.name, "Book") + "_all_stories";
+			bookFolder = new Folder(folderBase);
+			var fc = 1; while (bookFolder.exists) { bookFolder = new Folder(folderBase + "_" + fc); fc++; }
+			if (bookFolder.create()) {
+				revealTarget = bookFolder;
+			} else {
+				problems.push("Could not create " + bookFolder.fsName);
+				bookFolder = null;
+			}
+		}
+		if (isConsolidated) {
+			var ext = isMarkdown ? ".md" : ".txt";
+			var baseName = sanitizeFilename(source.name, isBook ? "Book" : "Document") + "_all_stories";
+			// Use fsName: File URI-decodes Folder strings, mangling "%" and "#".
+			out = new File(targetFolder.fsName + "/" + baseName + ext);
+			var c = 1; while (out.exists) { out = new File(targetFolder.fsName + "/" + baseName + "_" + c + ext); c++; }
+			if (out.open("w")) {
+				out.encoding = "UTF-8";
+				revealTarget = out;
+			} else {
+				problems.push("Could not write " + out.fsName);
+				out = null;
+			}
+		}
+
+		if (!isBook) {
+			if (!isConsolidated || out) {
+				try {
+					var r = exportDocument(source.doc, opts, targetFolder, setProgress);
+					addTotals(r);
+					if (out && r.text) { out.write(r.text); wroteAny = true; }
+				} catch (eOne) { problems.push(source.name + ": " + (eOne.message || eOne)); }
+			}
+		} else if (out || bookFolder) {
+			var contents = [];
+			try { contents = source.book.bookContents.everyItem().getElements(); } catch (eBC) {}
+			var n = contents.length;
+			var padWidth = Math.max(2, ("" + n).length);
+			for (var ci = 0; ci < n; ci++) {
+				var chName = "";
+				try { chName = contents[ci].name.replace(/\.indd$/i, ""); } catch (eCN) {}
+				if (!chName) chName = "Document " + (ci + 1);
+				var label = (ci + 1) + " of " + n + " (" + chName + ")";
+				var base = ci / n * 100, span = 100 / n;
+				setProgress(label + ": opening…", base);
+
+				var opened = openBookDocument(contents[ci]);
+				if (!opened.doc) { problems.push(chName + ": " + opened.error); continue; }
+				try {
+					// RTF/Tagged: one subfolder per chapter, created only if something is exported.
+					var chFolder = isConsolidated ? targetFolder
+						: new Folder(bookFolder.fsName + "/" + zeroPad(ci + 1, padWidth) + "_" + sanitizeFilename(chName, "Document"));
+					var rc = exportDocument(opened.doc, opts, chFolder, (function(lbl, b, sp) {
+						return function(msg, pct) { setProgress(lbl + ": " + msg, b + pct * sp / 100); };
+					})(label, base, span));
+					addTotals(rc);
+					if (out && rc.text) {
+						out.write((wroteAny ? "\n\n" + (isMarkdown ? "--------\n\n" : "") : "") + chapterMarker(chName, isMarkdown) + "\n\n" + rc.text);
+						wroteAny = true;
+					}
+				} catch (eDoc) {
+					problems.push(chName + ": " + (eDoc.message || eDoc));
+				} finally {
+					if (opened.openedByScript) { try { opened.doc.close(SaveOptions.NO); } catch (eC) {} }
+				}
+				$.gc();
+			}
+		}
+
+		setProgress("Done.", 100);
+	} finally {
+		if (out) {
+			if (wroteAny) out.write("\n");
+			out.close();
+			if (!wroteAny) { try { out.remove(); } catch (eRm) {} revealTarget = targetFolder; }
+		}
+		if (bookFolder && bookFolder.getFiles().length === 0) {
+			try { bookFolder.remove(); } catch (eRmF) {}
+			revealTarget = targetFolder;
+		}
+		__ALL_TABLES_INDEX__ = __TABLES_BY_STORY_ID__ = __EMITTED_TABLE_IDS__ = __HEADING_SIZE_LEVELS__ = null;
+		try { app.scriptPreferences.enableRedraw = prevRedraw; } catch (eRD) {}
+		try { if (progWin) { progWin.hide(); progWin.close(); } } catch (eWC) {}
+	}
+
+	if (totals.exported === 0 || totals.failed > 0 || problems.length > 0) {
+		var msg = (totals.exported === 0) ? "Export produced no output.\n\n" : "Export completed with problems.\n\n";
+		msg += "Exported: " + totals.exported + "\nSkipped: " + totals.skipped
+			+ " (TOC, too short, below minimum size, hidden, or on the pasteboard or a master page)"
+			+ (totals.failed > 0 ? "\nFailed: " + totals.failed : "");
+		if (problems.length > 0) {
+			var shown = problems.slice(0, 10);
+			msg += "\n\nCould not process:\n" + shown.join("\n")
+				+ (problems.length > shown.length ? "\n…and " + (problems.length - shown.length) + " more" : "");
+		}
+		if (totals.exported === 0) msg += "\n\nTry lowering the Minimum words or Minimum frame size filters.";
+		else msg += "\n\nFiles saved to:\n" + (bookFolder || targetFolder).fsName;
+		alert(msg);
+	} else {
+		revealInFinder(revealTarget);
+	}
+}
+
+/**
+ * Filters one document's stories and exports them in the chosen format.
+ * @param {Object} doc - InDesign document.
+ * @param {Object} opts - Export options from the dialog.
+ * @param {Object} targetFolder - Folder for RTF/Tagged files; created if missing.
+ * @param {Function} progress - progress(message, percent 0–100).
+ * @returns {Object} {exported, skipped, failed, text}; text holds MD/Plain Text output.
+ */
+function exportDocument(doc, opts, targetFolder, progress) {
+	var exportedCount = 0, skippedCount = 0, failedCount = 0;
+	var exportFormat = opts.format;
+	var isMarkdown  = (exportFormat === FORMAT_MARKDOWN);
+	var isPlainText = (exportFormat === FORMAT_PLAIN_TEXT);
+	var includeTables = opts.includeTables, preserveNumbering = opts.preserveNumbering;
+	var prettyMarkdown = opts.prettyMarkdown, tableCaptions = opts.tableCaptions;
+	var minWordCount = opts.minWordCount, minFrameSize = opts.minFrameSize;
+	var text = "";
 
 	if (includeTables) {
-		setProgress("Collecting tables…", 2);
-		__ALL_TABLES_INDEX__   = collectAllTables(app.activeDocument);
+		progress("Collecting tables…", 2);
+		__ALL_TABLES_INDEX__   = collectAllTables(doc);
 		__TABLES_BY_STORY_ID__ = bucketTablesByStoryId(__ALL_TABLES_INDEX__);
-		__EMITTED_TABLE_IDS__  = {};
 	} else {
 		__ALL_TABLES_INDEX__   = [];
 		__TABLES_BY_STORY_ID__ = {};
-		__EMITTED_TABLE_IDS__  = {};
 	}
+	__EMITTED_TABLE_IDS__ = {};
 
-	setProgress("Ordering stories…", 5);
-	// Walk stories in reading order (doc.stories returns creation order, which jumbles output).
-	var orderedStories = collectStoriesInReadingOrder(app.activeDocument);
+	progress("Ordering stories…", 5);
+	// Reading order, not doc.stories' creation order.
+	var orderedStories = collectStoriesInReadingOrder(doc);
 	var nOrdered = orderedStories.length;
 
-	var docName = sanitizeFilename(app.activeDocument.name.replace(/\.indd$/i, ""), "Document");
-
 	if (isMarkdown || isPlainText) {
-		// Combined filter + snapshot pass for MD / Plain Text.
-		// Building the snapshot here lets us count words from the already-batched
-		// paragraph contents instead of calling story.words.length (which forces
-		// InDesign to tokenize the entire story as a separate DOM round-trip).
-		// hasTables is resolved from the pre-built __TABLES_BY_STORY_ID__ index
-		// instead of story.tables.length, which is another per-story DOM call.
+		// MD / Plain Text: filter and snapshot in one pass. Word counts and table checks
+		// use prefetched data instead of per-story DOM calls.
 		var snapshots = [];
 		for (var i = 0; i < nOrdered; i++) {
 			var story = orderedStories[i];
-			setProgress("Scanning " + (i + 1) + " of " + nOrdered + " stories…", 5 + Math.round(i / nOrdered * 40));
+			progress("Scanning " + (i + 1) + " of " + nOrdered + " stories…", 5 + Math.round(i / nOrdered * 40));
 
 			if (story.storyType == StoryTypes.TOC_STORY) { skippedCount++; continue; }
 
-			// hasTables from the pre-built index -- no DOM call needed.
+			// From the prebuilt index; no DOM call.
 			var storyIdStr = "" + story.id;
 			var hasTables = includeTables && !!(__TABLES_BY_STORY_ID__[storyIdStr] && __TABLES_BY_STORY_ID__[storyIdStr].length > 0);
 
@@ -1512,11 +1584,10 @@ function exportStories(exportFormat, targetFolder, minWordCount, minFrameSize, p
 			var containers = story.textContainers;
 			var nContainers = containers.length;
 			for (var j = 0; j < nContainers; j++) {
-				// try/catch per container: textContainers can include TextPath objects,
-				// which have no geometricBounds -- treat those as not qualifying.
+				// textContainers can include TextPaths, which throw here; skip them.
 				try {
 					var tf = containers[j];
-					if (!isOnPasteboard(tf) && meetsMinimumSize(tf, minFrameSize)) {
+					if (isOnVisibleDocumentPage(tf) && meetsMinimumSize(tf, minFrameSize)) {
 						shouldExport = true; break;
 					}
 				} catch (eTC) {}
@@ -1527,8 +1598,7 @@ function exportStories(exportFormat, targetFolder, minWordCount, minFrameSize, p
 			try { snap = getStoryParaSnapshot(story); } catch (eSnap) {}
 			if (!snap) { failedCount++; continue; }
 
-			// Count words from the batched snapshot contents -- avoids story.words.length.
-			// Split on any whitespace so tabs (common in InDesign content) count as word breaks.
+			// Split on any whitespace so tabs count as word breaks.
 			var wordCount = 0;
 			for (var w = 0; w < snap.length; w++) {
 				var wc = trim(snap.contents[w] || "");
@@ -1539,20 +1609,19 @@ function exportStories(exportFormat, targetFolder, minWordCount, minFrameSize, p
 			snapshots.push(snap);
 		}
 
-		setProgress("Analysing heading sizes…", 46);
-		__HEADING_SIZE_LEVELS__ = inferHeadings ? buildHeadingSizeMap(snapshots) : null;
+		progress("Analysing heading sizes…", 46);
+		__HEADING_SIZE_LEVELS__ = opts.inferHeadings ? buildHeadingSizeMap(snapshots) : null;
 
 		var bigBuilder = { str: "" };
 		var nSnaps = snapshots.length;
 		for (var s = 0; s < nSnaps; s++) {
-			var snap = snapshots[s];
-			setProgress("Building story " + (s + 1) + " of " + nSnaps + "…", 47 + Math.round(s / nSnaps * 46));
+			var snap2 = snapshots[s];
+			progress("Building story " + (s + 1) + " of " + nSnaps + "…", 47 + Math.round(s / nSnaps * 46));
 			try {
-				// Build first, append after: if the build throws, the file shouldn't
-				// be left with a dangling story separator.
+				// Build before appending so a failed story leaves no dangling separator.
 				var piece = isMarkdown
-					? buildStoryAsMarkdown(snap, preserveNumbering, prettyMarkdown, tableCaptions)
-					: buildStoryAsPlainText(snap, preserveNumbering, tableCaptions);
+					? buildStoryAsMarkdown(snap2, preserveNumbering, prettyMarkdown, tableCaptions)
+					: buildStoryAsPlainText(snap2, preserveNumbering, tableCaptions);
 				if (bigBuilder.str.length > 0) bigBuilder.str += "\n\n--------\n\n";
 				bigBuilder.str += piece;
 				exportedCount++;
@@ -1560,58 +1629,49 @@ function exportStories(exportFormat, targetFolder, minWordCount, minFrameSize, p
 		}
 
 		if (includeTables) appendStandaloneTablesBlock(bigBuilder, isMarkdown, prettyMarkdown, tableCaptions, 2);
-
-		setProgress("Writing file…", 95);
-		var ext = isMarkdown ? ".md" : ".txt";
-		// Build paths from fsName: stringifying the Folder yields its URI form, and the
-		// File constructor URI-decodes it, mangling names containing "%" or "#".
-		var out = new File(targetFolder.fsName + "/" + docName + "_all_stories" + ext);
-		var c = 1; while (out.exists) { out = new File(targetFolder.fsName + "/" + docName + "_all_stories_" + c + ext); c++; }
-		writeStringToFile(out, bigBuilder.str.replace(/\n+$/, "") + "\n");
-		revealTarget = out;
+		text = bigBuilder.str.replace(/\n+$/, "");
 
 	} else {
-		// RTF / Tagged Text: per-story export (InDesign's exportFile is the only way
-		// to preserve native styling, and it writes one story per file).
+		// RTF / Tagged Text: one file per story via exportFile, which keeps styling.
 		__HEADING_SIZE_LEVELS__ = null;
 
-		// Filter pass for RTF / Tagged Text.
-		// story.words.length is kept here since exportFile costs far more than word-counting.
+		// Filter pass. story.words.length is fine here; exportFile dominates the cost.
 		var storiesToProcess = [];
-		for (var i = 0; i < nOrdered; i++) {
-			var story = orderedStories[i];
-			if (story.storyType == StoryTypes.TOC_STORY) { skippedCount++; continue; }
+		for (var i2 = 0; i2 < nOrdered; i2++) {
+			var story1 = orderedStories[i2];
+			if (story1.storyType == StoryTypes.TOC_STORY) { skippedCount++; continue; }
 
-			var storyIdStr = "" + story.id;
-			var hasTables = includeTables && !!(__TABLES_BY_STORY_ID__[storyIdStr] && __TABLES_BY_STORY_ID__[storyIdStr].length > 0);
+			var storyIdStr1 = "" + story1.id;
+			var hasTables1 = includeTables && !!(__TABLES_BY_STORY_ID__[storyIdStr1] && __TABLES_BY_STORY_ID__[storyIdStr1].length > 0);
 
-			var shouldExport = false;
-			var containers = story.textContainers;
-			var nContainers = containers.length;
-			for (var j = 0; j < nContainers; j++) {
-				// try/catch per container: textContainers can include TextPath objects,
-				// which have no geometricBounds -- treat those as not qualifying.
+			var shouldExport1 = false;
+			var containers1 = story1.textContainers;
+			var nContainers1 = containers1.length;
+			for (var j1 = 0; j1 < nContainers1; j1++) {
+				// textContainers can include TextPaths, which throw here; skip them.
 				try {
-					var tf = containers[j];
-					if (!isOnPasteboard(tf) && meetsMinimumSize(tf, minFrameSize)) {
-						shouldExport = true; break;
+					var tf1 = containers1[j1];
+					if (isOnVisibleDocumentPage(tf1) && meetsMinimumSize(tf1, minFrameSize)) {
+						shouldExport1 = true; break;
 					}
-				} catch (eTC) {}
+				} catch (eTC1) {}
 			}
-			if (!shouldExport) { skippedCount++; continue; }
+			if (!shouldExport1) { skippedCount++; continue; }
 
-			if (getWordCount(story) < minWordCount && !hasTables) { skippedCount++; continue; }
+			if (getWordCount(story1) < minWordCount && !hasTables1) { skippedCount++; continue; }
 
-			storiesToProcess.push(story);
+			storiesToProcess.push(story1);
 		}
 
 		var nProcess = storiesToProcess.length;
+		if (nProcess > 0 && !targetFolder.exists && !targetFolder.create()) {
+			throw new Error("could not create folder " + targetFolder.fsName);
+		}
 		for (var idx = 0; idx < nProcess; idx++) {
 			var story2 = storiesToProcess[idx];
-			setProgress("Exporting story " + (idx + 1) + " of " + nProcess + "…", 10 + Math.round(idx / nProcess * 85));
+			progress("Exporting story " + (idx + 1) + " of " + nProcess + "…", 10 + Math.round(idx / nProcess * 85));
 			try {
-				// Derive a filename from the first few words. Grab a single leading
-				// character range in one DOM call instead of one call per word.
+				// Name the file from its first few words, read in one DOM call.
 				var rawName = "";
 				try {
 					var charCount = story2.characters.length;
@@ -1623,33 +1683,18 @@ function exportStories(exportFormat, targetFolder, minWordCount, minFrameSize, p
 				} catch (eNm) { rawName = ""; }
 				var fileName = sanitizeFilename(rawName, "Story_" + story2.id);
 
-				var extension = (exportFormat === FORMAT_RTF) ? ".rtf" : ".txt";
+				var isRtf = (exportFormat === FORMAT_RTF);
+				var extension = isRtf ? ".rtf" : ".txt";
 				var outFile = new File(targetFolder.fsName + "/" + fileName + extension);
 				var counter = 1; while (outFile.exists) { outFile = new File(targetFolder.fsName + "/" + fileName + "_" + counter + extension); counter++; }
 
-				exportRtfOrTaggedAtomic(story2, exportFormat, outFile, preserveNumbering);
+				story2.exportFile(isRtf ? ExportFormat.RTF : ExportFormat.TAGGED_TEXT, outFile);
 				exportedCount++;
 			} catch (eStory) { failedCount++; }
 		}
 	}
 
-	setProgress("Done.", 100);
-
-	} finally {
-		try { app.scriptPreferences.enableRedraw = prevRedraw; } catch (eRD) {}
-		try { if (progWin) { progWin.hide(); progWin.close(); } } catch (eWC) {}
-	}
-
-	if (exportedCount === 0 || failedCount > 0) {
-		var msg = exportedCount === 0
-			? "Export produced no output.\n\nSkipped: " + skippedCount + " (TOC, too short, on pasteboard, or below minimum size)"
-				+ (failedCount > 0 ? "\nFailed: " + failedCount : "")
-				+ "\n\nTry lowering the Minimum words or Minimum frame size filters."
-			: "Export completed with " + failedCount + " failed " + (failedCount === 1 ? "story" : "stories") + ".\n\nExported: " + exportedCount + "\nSkipped: " + skippedCount + "\nFailed: " + failedCount + "\n\nFiles saved to:\n" + targetFolder.fsName;
-		alert(msg);
-	} else {
-		revealInFinder(revealTarget);
-	}
+	return { exported: exportedCount, skipped: skippedCount, failed: failedCount, text: text };
 }
 
 // Entry point
